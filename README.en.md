@@ -6,7 +6,7 @@
 >
 > Deterministic Physics · Zero-dependency Python · Sub-millisecond · Edge Inference Ready
 
-**Current Version: v4.3.0 (Community Edition)**
+**Current Version: v4.5.0 (Community Edition)**
 
 [![Python](https://img.shields.io/badge/Python-3.7%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -29,7 +29,7 @@ Aligned with **ISO 10218** and **ISO/TS 15066**, it delivers **Power and Force L
 
 | Feature | Community Edition | Pro Edition |
 |---------|------------------|-------------|
-| Version | v4.3.0 | v4.3.1+ |
+| Version | v4.5.0 | v4.5.x Pro |
 | 4-layer safety verdict | ✅ | ✅ |
 | **Dynamic Contact Area** | ✅ | ✅ |
 | **Impulse Safety Boundary** | ✅ | ✅ |
@@ -128,7 +128,7 @@ Input (action + object + params)
 pip install rotor-safety-engine
 
 # Option 2: Install latest from GitHub
-pip install git+https://github.com/rotor-dynamics/safety-engine.git
+pip install git+https://github.com/Rotor-Safety-Engine/safety-engine.git
 
 # Option 3: Single file — just copy it
 cp src/safety_engine.py your_project/

@@ -6,7 +6,7 @@
 >
 > 纯确定性物理 · 动力学驱动 · 单文件零依赖 · 亚毫秒级 · 边缘推理就绪
 
-**当前版本：v4.3.0（社区版）**
+**当前版本：v4.5.0（社区版）**
 
 ---
 
@@ -24,7 +24,7 @@ Rotor Safety Engine 是一款面向协作机器人与人形机器人的 **实时
 
 | 功能 | 社区版（Community） | 企业版（Pro） |
 |------|-------------------|--------------|
-| 版本 | v4.3.0 | v4.3.1+ |
+| 版本 | v4.5.0 | v4.5.x Pro |
 | 四层安全判定 | ✅ | ✅ |
 | **动态接触面积（Dynamic Contact Area）** | ✅ | ✅ |
 | **冲量安全边界（Impulse Safety Boundary）** | ✅ | ✅ |
@@ -123,7 +123,7 @@ Rotor Safety Engine 是一款面向协作机器人与人形机器人的 **实时
 pip install rotor-safety-engine
 
 # 方式 2：从 GitHub 安装最新版
-pip install git+https://github.com/rotor-dynamics/safety-engine.git
+pip install git+https://github.com/Rotor-Safety-Engine/safety-engine.git
 
 # 方式 3：单文件，直接拷走即可
 cp src/safety_engine.py your_project/

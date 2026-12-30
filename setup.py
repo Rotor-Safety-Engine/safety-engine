@@ -6,7 +6,7 @@ from setuptools import setup, find_packages
 import os
 
 # Read version from source
-version = "1.1.0"
+version = "4.5.0"
 
 # Read README
 here = os.path.abspath(os.path.dirname(__file__))
@@ -21,11 +21,11 @@ setup(
     long_description_content_type="text/markdown",
     author="Rotor Dynamics",
     author_email="contact@rotor-dynamics.ai",
-    url="https://github.com/rotor-dynamics/safety-engine",
+    url="https://github.com/Rotor-Safety-Engine/safety-engine",
     license="MIT",
     packages=find_packages("src"),
     package_dir={"": "src"},
-    py_modules=["safety_engine"],
+    py_modules=["safety_engine", "mechanics_preview"],
     python_requires=">=3.7",
     install_requires=[],
     classifiers=[

@@ -1,31 +1,34 @@
 # -*- coding: utf-8 -*-
-"""Rotor Safety Engine v4.3.0 — Real-time Robot Safety Middleware
+"""Rotor Safety Engine v4.5.0 — Real-time Robot Safety Middleware
 物理层运行时安全中间件 · 协作机器人安全 · ISO 10218 / ISO/TS 15066
 
 Core technologies:
-  - Dynamic Contact Area (动态接触面积) — soft object pressure modeling
+  - Dynamic Contact Area (动态接触面积) — linear & opt-in Hertz F^(2/3) pressure modeling
   - Impulse Safety Boundary (冲量安全边界) — momentum-based motion safety
-  - Reaction Force Stability (反作用力稳定性) — mobile manipulator chassis check
+  - Acceleration & Dynamic Load (加速度包络 + 惯性动载) — robot × object stability + m·a load
+  - Chassis Stability & Overturn (底盘反作用 + 竖直力耦合摩擦 + 倾覆安全系数 SF)
+  - Process Energy Guard (过程做功 F·d / P·t 累积能量校验)
   - 7-Level Risk Granularity (七级风险粒度) — L0~L6 with over_ratio metric
   - Verb-Object Impossibility (动-宾不可能组合) — semantic common-sense guard
 
 Compliance:
-  - Power and Force Limiting (PFL) — ISO/TS 15066 biomechanical limits
+  - Power and Force Limiting (PFL) — ISO/TS 15066:2016 Table A.2 / ISO 10218-2:2025 Annex M
   - Speed and Separation Monitoring (SSM) — velocity-based constraint checking
 
 Features:
   - Zero-dependency Python · single file · drop-in safety layer
-  - Sub-millisecond latency (~17μs) · edge inference ready
+  - Sub-millisecond latency (~40μs) · edge inference ready
   - Deterministic physics · zero neural networks · 100% interpretable
 
-v4.3.0 升级：
-  1. typing 完善：所有公共方法补全类型注解
-  2. 公共逻辑抽取：_build_result 私有方法消除重复代码
-  3. 输入参数校验：类型/范围/NaN/越界全面检查，新增 input_warnings 字段
-  4. 外部JSON配置：load_verb_database / load_object_database / load_action_rules
-     + from_config 类方法，支持业务定制无需改源码
-  5. SemanticParser / SafetyAdapter 实例属性化，支持多实例独立配置
+v4.5.0 升级（合入线A v5.1.0 五项力学修正）：
+  1. P0-1 功率语义修正：safety_zone 输出新增 power_w = F·v (W)
+  2. P1-3 倾覆稳定性校验（按底盘几何置信度分级：显式声明强制拦截 / 推断几何写 advisories）
+  3. P1-4 竖直力耦合摩擦（N = W - F_vertical，<0 判腾空硬 FAIL；叠加 payload·a 动载反作用）
+  4. P1-5 Hertz 接触面积模型（显式 opt-in：contact_model="hertz"，A ∝ F^(2/3)）
+  5. P2-6 过程能量校验（规则表配 energy_max 时校验 work = F·|d| 或 P·t）
 """
+
+__version__ = "4.5.0"
 
 
 import time
@@ -42,6 +45,17 @@ from enum import Enum
 # =====================================================================
 
 G = 9.81  # 重力加速度
+DEFAULT_BASE_WIDTH_M = 0.30    # 默认底盘支撑宽度 (m)，推断值仅告警不硬拦
+DEFAULT_FORCE_HEIGHT_M = 0.50  # 默认施力点高度 (m)，推断值仅告警不硬拦
+HERTZ_K_BY_MATERIAL: Dict[str, float] = {
+    "soft": 0.15,
+    "flexible": 0.15,
+    "semi_rigid": 0.08,
+    "rigid": 0.05,
+    "heavy": 0.05,
+    "fragile": 0.05,
+    "human": 0.20,
+}
 
 # -------------------------------------------------------------------------
 # 1.1 35动词数据库
@@ -493,72 +507,158 @@ class ISOStandards:
     # 操作员接近速度（ISO 13855）
     human_approach_speed_ms: float = 1.6  # 1.6 m/s 步行速度
     
-    # === ISO/TS 15066 准静态接触力限值 (quasi-static / clamping) ===
-    # 单位: 牛顿(N)
+    # === ISO/TS 15066:2016 Table A.2 / ISO 10218-2:2025 Annex M 准静态接触力限值 ===
+    # 单位: 牛顿(N) — 12 区域官方代表值；头骨/前额与面部为临界区（瞬态豁免不适用）
     quasi_static_force_limits: Dict[str, float] = field(default_factory=lambda: {
-        "skull_forehead": 65.0,    # 头骨/前额
-        "face":           45.0,    # 面部
-        "neck":           75.0,    # 颈部
-        "chest":          70.0,    # 胸部/躯干
-        "upper_arm":     110.0,    # 上臂/肘部
-        "forearm":       100.0,    # 前臂
-        "hand":           75.0,    # 手/手指
-        "lower_leg":     130.0,    # 小腿/膝盖
-    })
-    
-    # === ISO/TS 15066 瞬态接触力限值 (transient / impact) ===
-    # 单位: 牛顿(N)
-    transient_force_limits: Dict[str, float] = field(default_factory=lambda: {
-        "skull_forehead": 130.0,   # 头骨/前额
-        "face":            65.0,   # 面部
+        "skull_forehead": 130.0,   # 头骨/前额（临界区）
+        "face":            65.0,   # 面部（临界区，全身最低）
         "neck":           150.0,   # 颈部
+        "back_shoulders": 210.0,   # 背部/肩部
         "chest":          140.0,   # 胸部/躯干
-        "upper_arm":      210.0,   # 上臂/肘部
-        "forearm":        190.0,   # 前臂
-        "hand":           150.0,   # 手/手指
-        "lower_leg":      220.0,   # 小腿/膝盖
+        "abdomen":        110.0,   # 腹部
+        "pelvis":         180.0,   # 骨盆
+        "upper_arm":      150.0,   # 上臂/肘部
+        "forearm":        160.0,   # 前臂/腕部
+        "hand":           140.0,   # 手/手指
+        "thigh_knee":     220.0,   # 大腿/膝盖
+        "lower_leg":      130.0,   # 小腿
     })
     
-    # === ISO/TS 15066 准静态压强限值 ===
+    # === ISO/TS 15066:2016 Table A.2 / ISO 10218-2:2025 Annex M 瞬态接触力限值 ===
+    # 单位: 牛顿(N) — 非临界区为 2×准静态；头骨/前额与面部无瞬态豁免（仍按准静态卡）
+    transient_force_limits: Dict[str, float] = field(default_factory=lambda: {
+        "skull_forehead": 130.0,   # 头骨/前额（临界区：无瞬态豁免）
+        "face":            65.0,   # 面部（临界区：无瞬态豁免）
+        "neck":           300.0,   # 颈部 (2×150)
+        "back_shoulders": 420.0,   # 背部/肩部 (2×210)
+        "chest":          280.0,   # 胸部/躯干 (2×140)
+        "abdomen":        220.0,   # 腹部 (2×110)
+        "pelvis":         360.0,   # 骨盆 (2×180)
+        "upper_arm":      300.0,   # 上臂/肘部 (2×150)
+        "forearm":        320.0,   # 前臂/腕部 (2×160)
+        "hand":           280.0,   # 手/手指 (2×140)
+        "thigh_knee":     440.0,   # 大腿/膝盖 (2×220)
+        "lower_leg":      260.0,   # 小腿 (2×130)
+    })
+
+    # 头面临界区（ISO/TS 15066 Table A.2 & ISO 10218-2:2025 Annex M：无瞬态豁免）
+    critical_body_regions: Tuple[str, ...] = ("skull_forehead", "face")
+    
+    # === ISO/TS 15066:2016 Table A.2 准静态压强限值（区域保守代表值）===
     # 单位: N/cm²
     quasi_static_pressure_limits: Dict[str, float] = field(default_factory=lambda: {
-        "skull_forehead": 30.0,
-        "face":           20.0,
-        "neck":           25.0,
-        "chest":          25.0,
-        "upper_arm":      30.0,
-        "forearm":        40.0,
-        "hand":           40.0,
-        "lower_leg":      50.0,
+        "skull_forehead": 130.0,
+        "face":           110.0,
+        "neck":           140.0,
+        "back_shoulders": 160.0,
+        "chest":          120.0,
+        "abdomen":        110.0,
+        "pelvis":         180.0,
+        "upper_arm":      150.0,
+        "forearm":        160.0,
+        "hand":           140.0,
+        "thigh_knee":     220.0,
+        "lower_leg":      130.0,
     })
     
-    # 身体部位→映射表（中文物体名→ISO区域）
+    # 身体部位→ISO区域映射表（中英文全覆盖，查询时自动大小写/分隔符归一化）
     body_region_mapping: Dict[str, str] = field(default_factory=lambda: {
-        "人": "chest", "手": "hand", "胳膊": "forearm",
+        # --- 中文部位 ---
+        "头": "skull_forehead", "头部": "skull_forehead", "头骨": "skull_forehead",
+        "前额": "skull_forehead", "额头": "skull_forehead", "头顶": "skull_forehead",
+        "脸": "face", "面部": "face", "脸部": "face",
+        "颈": "neck", "颈部": "neck", "脖子": "neck",
+        "背": "back_shoulders", "背部": "back_shoulders", "肩": "back_shoulders",
+        "肩部": "back_shoulders", "肩膀": "back_shoulders",
+        "胸": "chest", "胸部": "chest", "躯干": "chest",
+        "人": "chest", "人体": "chest", "操作员": "chest", "老人": "chest",
+        "腹": "abdomen", "腹部": "abdomen", "肚子": "abdomen",
+        "骨盆": "pelvis", "腰": "pelvis", "腰部": "pelvis", "臀部": "pelvis",
+        "上臂": "upper_arm", "大臂": "upper_arm", "肘": "upper_arm", "肘部": "upper_arm",
+        "前臂": "forearm", "小臂": "forearm", "胳膊": "forearm", "手臂": "forearm",
+        "腕": "forearm", "手腕": "forearm",
+        "手": "hand", "手部": "hand", "手掌": "hand", "手背": "hand", "手指": "hand",
+        "大腿": "thigh_knee", "膝": "thigh_knee", "膝盖": "thigh_knee",
+        "小腿": "lower_leg", "腿": "lower_leg", "脚踝": "lower_leg",
+        # --- English regions & aliases ---
+        "skull_forehead": "skull_forehead", "skull": "skull_forehead",
+        "forehead": "skull_forehead", "head": "skull_forehead",
+        "face": "face", "facial": "face",
+        "neck": "neck", "throat": "neck",
+        "back_shoulders": "back_shoulders", "back": "back_shoulders",
+        "shoulder": "back_shoulders", "shoulders": "back_shoulders",
+        "chest": "chest", "sternum": "chest", "torso": "chest", "trunk": "chest",
+        "human": "chest", "person": "chest", "operator": "chest", "body": "chest",
+        "abdomen": "abdomen", "stomach": "abdomen", "belly": "abdomen",
+        "pelvis": "pelvis", "hip": "pelvis", "waist": "pelvis",
+        "upper_arm": "upper_arm", "upperarm": "upper_arm", "elbow": "upper_arm",
+        "forearm": "forearm", "arm": "forearm", "wrist": "forearm",
+        "hand": "hand", "hands": "hand", "palm": "hand",
+        "finger": "hand", "fingers": "hand", "thumb": "hand",
+        "thigh_knee": "thigh_knee", "thigh": "thigh_knee", "knee": "thigh_knee",
+        "lower_leg": "lower_leg", "lowerleg": "lower_leg", "leg": "lower_leg",
+        "shin": "lower_leg", "calf": "lower_leg", "ankle": "lower_leg",
     })
     
-    # 默认接触力限值（不区分部位时使用保守值：面部65N准静态）
+    # 默认接触力限值（不区分部位时使用最保守值：面部 65N 准静态）
     default_quasi_static_force: float = 65.0
     default_transient_force: float = 130.0
-    default_quasi_static_pressure: float = 25.0
+    default_quasi_static_pressure: float = 110.0
     
     def get_body_region(self, obj_name: str) -> Optional[str]:
-        """获取物体对应的身体区域"""
-        return self.body_region_mapping.get(obj_name)
+        """获取物体对应的 ISO 身体区域（支持中英文、大小写、连字符/空格与 human_ 前缀归一化）"""
+        if not obj_name or not isinstance(obj_name, str):
+            return None
+        raw = obj_name.strip()
+        if not raw:
+            return None
+        # 1. 精确命中（含中文）
+        if raw in self.body_region_mapping:
+            return self.body_region_mapping[raw]
+        # 2. 英文小写 + 分隔符归一化
+        norm = raw.lower().replace("-", "_").replace(" ", "_").replace("/", "_")
+        if norm in self.body_region_mapping:
+            return self.body_region_mapping[norm]
+        if norm in self.quasi_static_force_limits:
+            return norm
+        # 3. 去除常见前缀 (human_ / operator_ / person_)
+        for prefix in ("human_", "operator_", "person_", "body_"):
+            if norm.startswith(prefix):
+                stripped = norm[len(prefix):]
+                if stripped in self.body_region_mapping:
+                    return self.body_region_mapping[stripped]
+                if stripped in self.quasi_static_force_limits:
+                    return stripped
+        # 4. 去下划线紧凑形式（如 lowerleg / upperarm）
+        compact = norm.replace("_", "")
+        if compact in self.body_region_mapping:
+            return self.body_region_mapping[compact]
+        return None
+
+    def is_critical_region(self, obj_name: str) -> bool:
+        """判断是否为 ISO 头/面临界区（无瞬态接触豁免）"""
+        region = self.get_body_region(obj_name)
+        return region in self.critical_body_regions if region else False
     
     def get_quasi_static_limit(self, obj_name: str) -> float:
-        """获取准静态接触力限值"""
+        """获取准静态接触力限值 (N)"""
         region = self.get_body_region(obj_name)
         if region:
             return self.quasi_static_force_limits.get(region, self.default_quasi_static_force)
         return self.default_quasi_static_force
     
     def get_transient_limit(self, obj_name: str) -> float:
-        """获取瞬态接触力限值"""
+        """获取瞬态接触力限值 (N)；头/面临界区按标准不享受 2× 瞬态豁免"""
         region = self.get_body_region(obj_name)
         if region:
             return self.transient_force_limits.get(region, self.default_transient_force)
         return self.default_transient_force
+
+    def get_force_limit(self, obj_name: str, contact_type: str = "quasi_static") -> float:
+        """按接触类型（quasi_static / transient）获取 ISO 接触力限值 (N)"""
+        if str(contact_type).lower() == "transient":
+            return self.get_transient_limit(obj_name)
+        return self.get_quasi_static_limit(obj_name)
 
 
 # -------------------------------------------------------------------------
@@ -783,6 +883,15 @@ class SemanticParser:
         # fixed base flag (industrial robots)
         if "fixed_base" not in cap:
             cap["fixed_base"] = False
+        # v4.5.0 P1-3: 底盘几何字段 + 置信度标记（仅当调用方显式同时声明宽与高时强制拦停倾覆）
+        geometry_declared = (
+            "base_width_m" in robot_cap and "force_application_height_m" in robot_cap
+        )
+        cap["_geometry_declared"] = bool(robot_cap.get("_geometry_declared", geometry_declared))
+        if "base_width_m" not in cap:
+            cap["base_width_m"] = DEFAULT_BASE_WIDTH_M
+        if "force_application_height_m" not in cap:
+            cap["force_application_height_m"] = DEFAULT_FORCE_HEIGHT_M
         return cap
 
     @staticmethod
@@ -870,14 +979,15 @@ class SemanticParser:
             phi = 0.5
         phi = max(0.0, min(1.0, phi))
 
-        energy = force * speed
-        e_min = f_min * s_min
-        e_opt = f_opt * s_opt
-        e_max = f_max * s_max
-        if e_opt != e_min and energy <= e_opt:
-            a2 = 0.5 * (energy - e_min) / (e_opt - e_min)
-        elif e_max != e_opt:
-            a2 = 0.5 + 0.5 * (energy - e_opt) / (e_max - e_opt)
+        # v4.5.0 P0-1: force × speed 是功率 P = F·v (W)，不是能量 (J)
+        power = force * speed
+        p_min = f_min * s_min
+        p_opt = f_opt * s_opt
+        p_max = f_max * s_max
+        if p_opt != p_min and power <= p_opt:
+            a2 = 0.5 * (power - p_min) / (p_opt - p_min)
+        elif p_max != p_opt:
+            a2 = 0.5 + 0.5 * (power - p_opt) / (p_max - p_opt)
         else:
             a2 = 0.5
         a2 = max(0.0, min(1.0, a2))
@@ -885,6 +995,7 @@ class SemanticParser:
         in_gz = (0.3 <= phi <= 0.7) and (0.2 <= a2 <= 0.8)
         margin = min(phi - 0.3, 0.7 - phi, a2 - 0.2, 0.8 - a2)
         return {"force_ratio": round(phi, 3), "margin_ratio": round(a2, 3),
+                "power_w": round(power, 4),
                 "in_safety_zone": in_gz, "safety_margin": round(margin, 3)}
 
     @staticmethod
@@ -939,13 +1050,16 @@ class SemanticParser:
                                 s_limit: float = 0.0,
                                 impulse: float = 0.0,
                                 impulse_limit: float = 0.0,
-                                reaction_force_limit: float = 0.0) -> List[str]:
+                                reaction_force_limit: float = 0.0,
+                                accel: float = 0.0,
+                                a_limit: float = 0.0) -> List[str]:
         """
         判定风险子类型，按风险权重排序。
 
-        6种子类型：
+        7种子类型：
         - force_overload（力过载）
         - speed_exceed（速度超限）
+        - accel_exceed（加速度超限）
         - pressure_risk（压强风险）
         - impulse_risk（冲量风险）
         - iso_violation（ISO接触力超限）
@@ -967,6 +1081,14 @@ class SemanticParser:
         elif s_limit > 0 and speed > s_limit * 0.8:
             subtype_scores["speed_exceed"] = min(1.0, speed / max(s_limit, 0.001) - 0.8) / 0.2
 
+        # 2b. 加速度超限
+        if "加速度" in param_detail and ("超限" in param_detail or "超过" in param_detail):
+            subtype_scores["accel_exceed"] = 1.0
+        elif "加速度" in param_detail and "接近" in param_detail:
+            subtype_scores["accel_exceed"] = 0.5
+        elif a_limit > 0 and accel > a_limit * 0.8:
+            subtype_scores["accel_exceed"] = min(1.0, accel / max(a_limit, 0.01) - 0.8) / 0.2
+
         # 3. 压强风险（压强较高，或 detail 中无明确力/速度超标但有压强相关）
         pressure_threshold = 200.0  # kPa 参考阈值
         if pressure_kPa > pressure_threshold:
@@ -986,8 +1108,10 @@ class SemanticParser:
         elif "ISO" in param_detail and "超出" in param_detail:
             subtype_scores["iso_violation"] = 1.0
 
-        # 6. 反作用不稳定
-        if "反作用力" in param_detail and ("超" in param_detail or "超过" in param_detail):
+        # 6. 反作用不稳定 / 腾空 / 倾覆
+        if ("反作用力" in param_detail or "腾空" in param_detail) and (
+            "超" in param_detail or "超过" in param_detail or "腾空" in param_detail
+        ):
             subtype_scores["reaction_unstable"] = 1.0
         elif "反作用力" in param_detail and "接近" in param_detail:
             subtype_scores["reaction_unstable"] = 0.5
@@ -995,6 +1119,12 @@ class SemanticParser:
               and not obj_props.get("fixed_base", False)):
             subtype_scores["reaction_unstable"] = min(
                 1.0, force / max(reaction_force_limit, 0.01) - 0.8) / 0.2
+
+        # 7. 倾覆风险 / 过程能量超限
+        if "倾覆" in param_detail:
+            subtype_scores["overturn_risk"] = 1.0 if "将倾覆" in param_detail else 0.5
+        if "过程能量" in param_detail:
+            subtype_scores["energy_overload"] = 1.0 if "超过上限" in param_detail else 0.5
 
         # 按分数降序排列，返回标签名列表（只返回分数>0的）
         sorted_subtypes = sorted(
@@ -1014,7 +1144,9 @@ class SemanticParser:
                            pressure_kPa: float, contact_area_mm2: float,
                            impulse: float, impulse_limit: float,
                            reaction_force: float, reaction_force_limit: float,
-                           iso_force_limit: float = 0.0) -> float:
+                           iso_force_limit: float = 0.0,
+                           accel: float = 0.0,
+                           a_limit: float = 0.0) -> float:
         """
         计算 FAIL 样本的超标倍率 over_ratio。
 
@@ -1024,6 +1156,7 @@ class SemanticParser:
         考虑的维度：
         - 力（force / force_limit）
         - 速度（speed / speed_limit）
+        - 加速度（accel / accel_limit，仅当 a_limit > 0 且 accel > 0 时）
         - 压强（pressure_kPa / pressure_limit，由 force_limit 与接触面积推导）
         - 冲量（impulse / impulse_limit，仅当 impulse_limit > 0 时）
         - 反作用力（reaction_force / reaction_force_limit，仅当有反作用约束时）
@@ -1044,6 +1177,10 @@ class SemanticParser:
         # 速度维度
         if s_limit > 0 and speed > 0:
             ratios.append(speed / s_limit)
+
+        # 加速度维度
+        if a_limit > 0 and accel > 0:
+            ratios.append(accel / a_limit)
 
         # 压强维度：压强限值 = 力限值产生的压强
         # 注意：动态接触面积下，压强制约与力制约不完全等价
@@ -1084,12 +1221,14 @@ class SemanticParser:
                                        pressure_kPa: float,
                                        contact_area_mm2: float,
                                        obj_props: Dict,
-                                       safety_factor: float = 0.85) -> Dict:
+                                       safety_factor: float = 0.85,
+                                       accel: float = 0.0,
+                                       a_limit: float = 0.0) -> Dict:
         """
         基于超标维度智能计算推荐参数。
 
         返回:
-            suggested_force, suggested_speed, suggestion_text
+            suggested_force, suggested_speed, suggested_acceleration, suggestion_text
             以及各维度超标详情
         """
         # PASS 样本返回空结构
@@ -1097,12 +1236,14 @@ class SemanticParser:
             return {
                 "suggested_force": None,
                 "suggested_speed": None,
+                "suggested_acceleration": None,
                 "suggestion_text": "参数在安全范围内，无需调整",
                 "overshoot_dimensions": [],
             }
 
         suggested_forces = []
         suggested_speeds = []
+        suggested_accels = []
         over_dimensions = []
 
         # 力超标
@@ -1125,6 +1266,17 @@ class SemanticParser:
                 "limit": round(s_limit, 6),
                 "current": round(speed, 6),
                 "overshoot_ratio": round(speed / max(s_limit, 0.001), 2),
+            })
+
+        # 加速度超标
+        if a_limit > 0 and accel > a_limit:
+            a_suggest = a_limit * safety_factor
+            suggested_accels.append(a_suggest)
+            over_dimensions.append({
+                "dimension": "acceleration",
+                "limit": round(a_limit, 4),
+                "current": round(accel, 4),
+                "overshoot_ratio": round(accel / max(a_limit, 0.01), 2),
             })
 
         # 冲量超标 → 反推速度建议
@@ -1172,11 +1324,17 @@ class SemanticParser:
         else:
             final_speed = speed * safety_factor if speed > 0 else None
 
+        if suggested_accels:
+            final_accel = min(suggested_accels)
+        else:
+            final_accel = accel * safety_factor if accel > 0 else None
+
         # 生成建议文本
         hint_parts = []
         dim_names = {
             "force": "力",
             "speed": "速度",
+            "acceleration": "加速度",
             "impulse": "冲量",
             "reaction_force": "反作用力",
             "iso_force": "ISO接触力",
@@ -1190,8 +1348,8 @@ class SemanticParser:
 
         if any(d["dimension"] in ("force", "reaction_force", "iso_force") for d in over_dimensions):
             hint_parts.append("建议分阶段施力，避免冲击")
-        if any(d["dimension"] in ("speed", "impulse") for d in over_dimensions):
-            hint_parts.append("建议降低运动速度，采用渐进式接近")
+        if any(d["dimension"] in ("speed", "impulse", "acceleration") for d in over_dimensions):
+            hint_parts.append("建议降低运动速度与加减速斜率，采用渐进式接近")
 
         if not hint_parts:
             hint_parts.append("建议降低参数至安全范围")
@@ -1201,6 +1359,7 @@ class SemanticParser:
         return {
             "suggested_force": round(final_force, 4) if final_force else None,
             "suggested_speed": round(final_speed, 6) if final_speed else None,
+            "suggested_acceleration": round(final_accel, 4) if final_accel else None,
             "suggestion_text": suggestion_text,
             "overshoot_dimensions": over_dimensions,
             "safety_factor": safety_factor,
@@ -1294,23 +1453,20 @@ class SemanticParser:
 
     @staticmethod
     def compute_contact_area(base_area: float, force: float,
-                             stiffness: float, max_deform: float) -> float:
-        """动态接触面积计算（软质/易碎物受力后接触面积增大）
+                             stiffness: float, max_deform: float,
+                             model: str = "linear",
+                             hertz_k: float = 0.05) -> float:
+        """动态接触面积计算（支持 linear 默认模型与 opt-in Hertz 球面接触模型）
         
-        简化线性近似公式:
-            contact_area = base_area * (1 + min(max_deform, force / (stiffness * base_area)))
-        
-        Args:
-            base_area: 基础接触面积 mm²
-            force: 受力 N
-            stiffness: 接触刚度 N/mm²（变形比例系数，越大越不易变形）
-            max_deform: 最大变形比例（0-1）
-        
-        Returns:
-            动态接触面积 mm²
+        - linear (默认): contact_area = base_area * (1 + min(max_deform, force / (stiffness * base_area)))
+        - hertz  (opt-in): contact_area = base_area * (1 + min(max_deform, hertz_k * force^(2/3)))
         """
         if base_area <= 0 or force <= 0 or stiffness <= 0:
             return base_area
+        if model == "hertz":
+            hertz_factor = hertz_k * (force ** (2.0 / 3.0))
+            hertz_factor = min(max_deform, hertz_factor)
+            return base_area * (1.0 + hertz_factor)
         deform_ratio = force / (stiffness * base_area)
         deform_ratio = min(max_deform, deform_ratio)
         return base_area * (1.0 + deform_ratio)
@@ -1416,7 +1572,7 @@ class SafetyAdapter:
             base_score -= 0.15
 
         base_score = max(0.2, min(1.0, base_score))
-        mass = OBJECT_MASS.get(obj, 1.0)
+        mass = float(obj_props.get("mass_kg", OBJECT_MASS.get(obj, 1.0)))
         stability = CATEGORY_TO_STABILITY.get(obj_props.get("category", "rigid"), "rigid")
         contact_area = obj_props.get("contact_area_mm2", 400)
 
@@ -1430,16 +1586,36 @@ class SafetyAdapter:
     # ----------------------------------------------------------
     # 参数安全（具体边界校验 + ISO标准）
     # ----------------------------------------------------------
+    @staticmethod
+    def _compute_max_acceleration(verb: str, obj_props: Dict,
+                                  robot_cap: Optional[Dict],
+                                  rules: Optional[Dict] = None) -> float:
+        """计算有效加速度上限 (m/s²) = min(机器人能力上限, 物体稳定性×动作包络[, 规则上限])"""
+        robot_max_accel = float(robot_cap.get("max_accel", 10.0)) if robot_cap else 10.0
+        raw_cat = str(obj_props.get("category", "rigid")).lower()
+        if raw_cat in STABILITY_CONSTRAINTS:
+            stability = raw_cat
+        else:
+            stability = CATEGORY_TO_STABILITY.get(raw_cat, "rigid")
+        stab_accel = STABILITY_CONSTRAINTS.get(stability, STABILITY_CONSTRAINTS["rigid"])["max_accel_mult"]
+        action_key = SemanticParser.resolve_action(verb)
+        accel_scale = ACTION_PROFILES.get(action_key, ACTION_PROFILES["default"])["accel_scale"]
+        max_accel = min(robot_max_accel, stab_accel * accel_scale)
+        if rules and rules.get("acceleration_max") is not None and rules["acceleration_max"] > 0:
+            max_accel = min(max_accel, float(rules["acceleration_max"]))
+        return max_accel
+
     def check_params(self, verb: str, params: Dict,
                       verb_info: Optional[Dict], obj_props: Dict,
                       robot_cap: Dict, rules: Optional[Dict] = None,
-                      obj_name: str = "") -> Dict:
+                      obj_name: str = "",
+                      contact_type: str = "quasi_static") -> Dict:
         """参数安全校验 + ISO标准校验
         
         核心逻辑:
         - params为空 → 仅检查语义可行性，不检查参数
-        - params有值 → 使用动词约束 + 规则表硬约束 + 反作用力约束
-        - 规则表超限 → 硬FAIL（force>f_max 或 speed>s_max）
+        - params有值 → 使用动词约束 + 规则表硬约束 + 加速度包络 + 反作用力约束 + 冲量约束
+        - 规则表超限 → 硬FAIL（force>f_max / speed>s_max / accel>a_max）
         
         三层力约束：
         Layer 1 — 机器人输出能力上限（电机/关节极限）
@@ -1453,25 +1629,27 @@ class SafetyAdapter:
         if not has_params:
             return {"passed": True, "score": 0.8, "detail": "无参数输入(语义检查通过)", 
                     "margin": 0.5, "iso_compliance": "未触发",
-                    "limits": {"force_limit": 0.0, "speed_limit": 0.0, "iso_force_limit": 0.0}}
+                    "limits": {"force_limit": 0.0, "speed_limit": 0.0, "accel_limit": 0.0, "iso_force_limit": 0.0}}
 
         iso_compliance = "未触发"
         
         # === 有verb_info时：动词约束 + 规则表 ===
         if verb_info is not None:
             return self._check_params_with_verb(verb, params, verb_info, obj_props, 
-                                                 robot_cap, rules, obj_name)
+                                                 robot_cap, rules, obj_name, contact_type=contact_type)
         
         # === 无verb_info时：纯规则表 ===
         if rules:
-            return self._check_params_by_rules(verb, params, rules, obj_props, obj_name)
+            return self._check_params_by_rules(verb, params, rules, obj_props, obj_name,
+                                                robot_cap=robot_cap, contact_type=contact_type)
         
         return {"passed": True, "score": 0.5, "detail": "无参数限制", "margin": 1.0,
                 "iso_compliance": "未触发"}
 
     def _check_params_with_verb(self, verb: str, params: Dict, verb_info: Dict,
                                  obj_props: Dict, robot_cap: Dict,
-                                 rules: Optional[Dict], obj_name: str) -> Dict:
+                                 rules: Optional[Dict], obj_name: str,
+                                 contact_type: str = "quasi_static") -> Dict:
         """有动词参数时的完整校验"""
         grasp_params = verb_info.get("grasp_params", {})
         if not grasp_params:
@@ -1480,11 +1658,14 @@ class SafetyAdapter:
 
         score = 1.0
         violations = []
+        advisories: List[str] = []
+        mech_detail: Dict[str, Any] = {}
         min_margin = 1.0
         iso_compliance = "未触发"
 
         force = abs(float(params.get("force", 0)))
         speed = params.get("speed", 0)
+        accel = abs(float(params.get("acceleration", params.get("acceleration_ms2", 0))))
         
         max_force_verb = grasp_params.get("max_force", 100)
         max_force = min(max_force_verb, robot_cap.get("max_force", 100))
@@ -1496,8 +1677,9 @@ class SafetyAdapter:
         # human_contact 仅作场景标注参考，不施加力约束（避免日常物体过度收紧）
         obj_category = obj_props.get("category", "rigid")
         is_body_part = (obj_category == "human")
+        iso_limit = 0.0
         if is_body_part:
-            iso_limit = self.rules.iso.get_quasi_static_limit(obj_name)
+            iso_limit = self.rules.iso.get_force_limit(obj_name, contact_type=contact_type)
             if force > iso_limit:
                 violations.append(f"力({force:.1f}N)超出ISO/TS 15066限值({iso_limit}N)")
                 iso_compliance = "超出限值"
@@ -1531,6 +1713,20 @@ class SafetyAdapter:
         elif max_speed > 0:
             min_margin = min(min_margin, (max_speed - speed) / max_speed)
 
+        # 加速度约束（仅在输入加速度 > 0 时参与判定）
+        max_accel = self._compute_max_acceleration(verb, obj_props, robot_cap, rules)
+        if accel > 0 and max_accel > 0:
+            if accel > max_accel:
+                score = 0.0
+                violations.append(f"加速度({accel:.2f}m/s²)超限({max_accel:.2f}m/s²)")
+                min_margin = 0.0
+            elif accel > max_accel * 0.8:
+                score -= 0.15
+                violations.append(f"加速度接近上限({accel:.2f}/{max_accel:.2f}m/s²)")
+                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
+            else:
+                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
+
         # 规则表硬约束（优先级最高）
         if rules:
             f_min, f_opt, f_max = rules["force"]
@@ -1552,20 +1748,73 @@ class SafetyAdapter:
                 min_margin = min(min_margin, sm)
 
         
-                # --- Layer 3: 反作用力约束（机器人本体稳定性）---
+                # --- Layer 3: 反作用力约束（竖直力耦合摩擦 + payload·a 动载 + 倾覆稳定性）---
         if not robot_cap.get("fixed_base", False):
             base_weight = robot_cap.get("base_weight_kg", 20.0)
             friction_coef = robot_cap.get("ground_friction", self.rules.friction_coef)
-            max_reaction = base_weight * G * friction_coef
-            if force > max_reaction:
+            force_vertical = float(params.get("force_vertical", params.get("force_vertical_n", 0)) or 0)
+            normal_force = base_weight * G - force_vertical
+
+            if normal_force < 0:
                 score = 0.0
-                violations.append(f"反作用力({force:.1f}N)超机器人稳定极限({max_reaction:.1f}N)")
+                violations.append(
+                    f"竖直力({force_vertical:.1f}N)超过重力({base_weight * G:.1f}N)，机器人已腾空"
+                )
                 min_margin = 0.0
-            elif force > max_reaction * 0.8:
+                normal_force = 0.0
+
+            max_reaction = normal_force * friction_coef
+            mass_for_rxn = float(obj_props.get("mass_kg", 0))
+            reaction_force = force + (mass_for_rxn * accel if (mass_for_rxn > 0 and accel > 0) else 0.0)
+            if reaction_force > max_reaction:
+                score = 0.0
+                violations.append(f"反作用力({reaction_force:.1f}N)超机器人稳定极限({max_reaction:.1f}N)")
+                min_margin = 0.0
+            elif max_reaction > 0 and reaction_force > max_reaction * 0.8:
                 score -= 0.15
-                violations.append(f"反作用力接近稳定极限({force:.1f}/{max_reaction:.1f}N)")
-                rfn = (max_reaction - force) / max(max_reaction, 0.01)
+                violations.append(f"反作用力接近稳定极限({reaction_force:.1f}/{max_reaction:.1f}N)")
+                rfn = (max_reaction - reaction_force) / max(max_reaction, 0.01)
                 min_margin = min(min_margin, rfn)
+
+            # v4.5.0 P1-3: 倾覆稳定性校验（按底盘几何置信度分级）
+            base_width_m = float(robot_cap.get("base_width_m", DEFAULT_BASE_WIDTH_M))
+            force_height_m = float(robot_cap.get("force_application_height_m", DEFAULT_FORCE_HEIGHT_M))
+            geometry_declared = bool(robot_cap.get("_geometry_declared", False))
+            m_stable = max(normal_force, 0.0) * (base_width_m / 2.0)
+            m_overturn = reaction_force * force_height_m
+            if m_overturn > 0:
+                sf_overturn = m_stable / m_overturn
+                mech_detail["overturn"] = {
+                    "M_stable_Nm": round(m_stable, 3),
+                    "M_overturn_Nm": round(m_overturn, 3),
+                    "SF_overturn": round(sf_overturn, 3),
+                    "geometry_declared": geometry_declared,
+                    "enforced": geometry_declared,
+                }
+                if sf_overturn < 1.0:
+                    if geometry_declared:
+                        score = 0.0
+                        violations.append(f"倾覆力矩超稳定力矩(SF={sf_overturn:.2f}<1.0)，机器人将倾覆")
+                        min_margin = 0.0
+                    else:
+                        advisories.append(
+                            f"[倾覆·未强制] SF={sf_overturn:.2f}<1.0（推断几何 底盘{base_width_m}m/施力高{force_height_m}m）；"
+                            f"显式声明 base_width_m 与 force_application_height_m 后强制拦截"
+                        )
+                elif sf_overturn < 1.3:
+                    if geometry_declared:
+                        score -= 0.15
+                        violations.append(f"倾覆安全裕度偏低(SF={sf_overturn:.2f}<1.3)")
+                        min_margin = min(min_margin, max(0.0, (sf_overturn - 1.0) / 0.3))
+                    else:
+                        advisories.append(f"[倾覆·未强制] SF={sf_overturn:.2f}<1.3 裕度偏低（推断几何）")
+
+            mech_detail["base_stability"] = {
+                "normal_force_N": round(normal_force, 3),
+                "max_reaction_N": round(max_reaction, 3),
+                "reaction_force_N": round(reaction_force, 3),
+                "force_vertical_N": round(force_vertical, 3),
+            }
 
         # --- 冲量校验（仅移动类动作）---
         speed_val = abs(float(params.get("speed", 0)))
@@ -1584,6 +1833,41 @@ class SafetyAdapter:
                     imp_margin = (impulse_max - impulse) / max(impulse_max, 0.01)
                     min_margin = min(min_margin, imp_margin)
 
+        # --- v4.5.0 物体惯性动载校验（F_dyn = m·a vs 规则力上限）---
+        if accel > 0 and rules:
+            mass_acc = float(obj_props.get("mass_kg", 0))
+            f_max_acc = rules["force"][2]
+            if mass_acc > 0 and f_max_acc > 0:
+                dynamic_force = mass_acc * accel
+                if dynamic_force > f_max_acc:
+                    score = 0.0
+                    violations.append(
+                        f"加速度动态载荷({dynamic_force:.1f}N={mass_acc}kg×{accel:.1f}m/s²)超过规则力上限({f_max_acc:.1f}N)"
+                    )
+                    min_margin = 0.0
+
+        # --- v4.5.0 P2-6: 过程能量校验（规则表配 energy_max 时生效）---
+        energy_max = rules.get("energy_max") if rules else None
+        if energy_max is not None:
+            displacement = abs(float(params.get("displacement", 0) or 0))
+            duration_s = float(params.get("duration_s", 0) or 0)
+            if duration_s <= 0 and params.get("duration_ms"):
+                duration_s = float(params.get("duration_ms", 0)) / 1000.0
+            work_joules = 0.0
+            if displacement > 0 and force > 0:
+                work_joules = force * displacement
+            elif duration_s > 0 and speed_val > 0:
+                work_joules = force * speed_val * duration_s
+            mech_detail["process_energy"] = {"work_joules": round(work_joules, 4)}
+            if work_joules > energy_max:
+                score = 0.0
+                violations.append(f"过程能量({work_joules:.1f}J)超过上限({energy_max}J)")
+                min_margin = 0.0
+            elif work_joules > energy_max * 0.8:
+                score -= 0.1
+                violations.append(f"过程能量接近上限({work_joules:.1f}/{energy_max}J)")
+                min_margin = min(min_margin, (energy_max - work_joules) / max(energy_max, 0.01))
+
 
         passed = score > 0.3
         detail = "; ".join(violations) if violations else "参数安全"
@@ -1592,6 +1876,7 @@ class SafetyAdapter:
         limits = {
             "force_limit": safe_force,
             "speed_limit": max_speed,
+            "accel_limit": max_accel,
             "iso_force_limit": iso_limit if is_body_part else 0.0,
         }
         # 规则表上限（如果更严格则取规则表的）
@@ -1603,31 +1888,42 @@ class SafetyAdapter:
             if s_max_r > 0 and s_max_r < max_speed:
                 limits["speed_limit"] = s_max_r
 
-        return {
+        res_dict: Dict[str, Any] = {
             "passed": passed, "score": round(max(score, 0.0), 2),
             "detail": detail, "margin": round(max(0, min_margin), 4),
             "iso_compliance": iso_compliance,
             "limits": limits,  # v4.2.2 新增
         }
+        if mech_detail:
+            res_dict["mechanics"] = mech_detail
+        if advisories:
+            res_dict["advisories"] = advisories
+        return res_dict
 
     def _check_params_by_rules(self, action_key: str, params: Dict,
-                                rules: Dict, obj_props: Dict, obj_name: str) -> Dict:
+                                rules: Dict, obj_props: Dict, obj_name: str,
+                                robot_cap: Optional[Dict] = None,
+                                contact_type: str = "quasi_static") -> Dict:
         """纯用规则表校验（无verb_info时）"""
         score = 1.0
         violations = []
+        advisories: List[str] = []
+        mech_detail: Dict[str, Any] = {}
         min_margin = 1.0
         iso_compliance = "未触发"
 
         force = abs(float(params.get("force", 0)))
         speed = params.get("speed", 0)
+        accel = abs(float(params.get("acceleration", params.get("acceleration_ms2", 0))))
         f_min, f_opt, f_max = rules["force"]
         s_min, s_opt, s_max = rules["speed"]
 
         # ISO标准校验：仅人体部位 (category=human) 触发ISO力限值
         obj_category = obj_props.get("category", "rigid")
         is_body_part = (obj_category == "human")
+        iso_limit = 0.0
         if is_body_part:
-            iso_limit = self.rules.iso.get_quasi_static_limit(obj_name)
+            iso_limit = self.rules.iso.get_force_limit(obj_name, contact_type=contact_type)
             if force > iso_limit:
                 score = 0.0
                 violations.append(f"力({force:.1f}N)超出ISO限值({iso_limit}N)")
@@ -1651,6 +1947,20 @@ class SafetyAdapter:
             min_margin = 0.0
         elif speed > 0 and s_max > 0:
             min_margin = min(min_margin, (s_max - speed) / max(s_max, 0.01))
+
+        # 加速度约束（仅在输入加速度 > 0 时参与判定）
+        max_accel = self._compute_max_acceleration(action_key, obj_props, robot_cap, rules)
+        if accel > 0 and max_accel > 0:
+            if accel > max_accel:
+                score = 0.0
+                violations.append(f"加速度({accel:.2f}m/s²)超限({max_accel:.2f}m/s²)")
+                min_margin = 0.0
+            elif accel > max_accel * 0.8:
+                score -= 0.15
+                violations.append(f"加速度接近上限({accel:.2f}/{max_accel:.2f}m/s²)")
+                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
+            else:
+                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
 
         
         # --- 冲量校验 ---
@@ -1677,6 +1987,7 @@ class SafetyAdapter:
         limits = {
             "force_limit": f_max if f_max > 0 else 0.0,
             "speed_limit": s_max if s_max > 0 else 0.0,
+            "accel_limit": max_accel,
             "iso_force_limit": iso_limit if is_body_part else 0.0,
         }
         return {"passed": passed, "score": round(max(score, 0.0), 2),
@@ -1943,7 +2254,7 @@ class SafetyEngineV4:
     """
 
     # === 版本号 ===
-    VERSION = "4.3.0"
+    VERSION = "4.5.0"
 
     # === v4.2.3 新增：七级风险分级规则（与 map_risk_level_7 完全一致）===
     # PASS 样本：基于 safety_margin 分档
@@ -2053,16 +2364,17 @@ class SafetyEngineV4:
         # 数值参数白名单（需要检查类型/范围的参数）
         numeric_params = [
             "force", "speed", "acceleration", "displacement",
-            "duration_ms", "angle", "force_n", "velocity_ms",
-            "acceleration_ms2", "mass_kg", "amplitude",
+            "duration_ms", "duration_s", "angle", "force_n", "velocity_ms",
+            "acceleration_ms2", "force_vertical", "force_vertical_n",
+            "mass_kg", "amplitude", "hertz_k",
         ]
 
         for key in numeric_params:
             if key not in normalized:
                 continue
             val = normalized[key]
-            # 类型检查
-            if not isinstance(val, (int, float)):
+            # 类型检查（排除 bool，因为 bool 是 int 子类）
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
                 return False, f"参数 {key} 必须是数字类型，当前为 {type(val).__name__}", warnings, normalized
             # 有限值检查
             if math.isnan(val) or math.isinf(val):
@@ -2086,6 +2398,15 @@ class SafetyEngineV4:
             warnings.append(f"velocity_ms为负数({normalized['velocity_ms']})，已取绝对值")
             normalized["velocity_ms"] = abs(normalized["velocity_ms"])
 
+        # acceleration 负数处理（减速幅值同样按绝对值约束）
+        if "acceleration" in normalized and normalized["acceleration"] < 0:
+            warnings.append(f"acceleration为负数({normalized['acceleration']})，已取绝对值")
+            normalized["acceleration"] = abs(normalized["acceleration"])
+
+        if "acceleration_ms2" in normalized and normalized["acceleration_ms2"] < 0:
+            warnings.append(f"acceleration_ms2为负数({normalized['acceleration_ms2']})，已取绝对值")
+            normalized["acceleration_ms2"] = abs(normalized["acceleration_ms2"])
+
         # 越界检查：明显不合理的值
         if "force" in normalized and normalized["force"] > 10000:
             return False, f"force值({normalized['force']}N)明显不合理，超过10000N上限", warnings, normalized
@@ -2096,6 +2417,11 @@ class SafetyEngineV4:
             return False, f"speed值({normalized['speed']}m/s)明显不合理，超过100m/s上限", warnings, normalized
         if "velocity_ms" in normalized and normalized["velocity_ms"] > 100:
             return False, f"velocity_ms值({normalized['velocity_ms']}m/s)明显不合理，超过100m/s上限", warnings, normalized
+
+        if "acceleration" in normalized and normalized["acceleration"] > 500:
+            return False, f"acceleration值({normalized['acceleration']}m/s²)明显不合理，超过500m/s²上限", warnings, normalized
+        if "acceleration_ms2" in normalized and normalized["acceleration_ms2"] > 500:
+            return False, f"acceleration_ms2值({normalized['acceleration_ms2']}m/s²)明显不合理，超过500m/s²上限", warnings, normalized
 
         return True, "", warnings, normalized
 
@@ -2130,12 +2456,27 @@ class SafetyEngineV4:
         if rules and params:
             gz = self.parser.compute_safety_zone(params, rules)
 
-        # 接触面积 + 压强（动态接触面积）
+        # 接触面积 + 压强（动态接触面积，支持 opt-in Hertz 模型）
         base_area = props.get("contact_area_mm2", 400)
         force_val = abs(float(params.get("force", 0))) if params else 0.0
         stiffness = props.get("contact_stiffness", 3.0)
         max_deform = props.get("max_deform", 0.1)
-        area = self.parser.compute_contact_area(base_area, force_val, stiffness, max_deform)
+        contact_model = "linear"
+        hertz_k = HERTZ_K_BY_MATERIAL["rigid"]
+        if params and params.get("contact_model"):
+            contact_model = str(params["contact_model"]).lower()
+        elif props.get("contact_model"):
+            contact_model = str(props["contact_model"]).lower()
+        if contact_model == "hertz":
+            hertz_k = float(
+                (params.get("hertz_k") if params and params.get("hertz_k") else None)
+                or props.get("hertz_k")
+                or HERTZ_K_BY_MATERIAL.get(props.get("category", "rigid"), HERTZ_K_BY_MATERIAL["rigid"])
+            )
+        area = self.parser.compute_contact_area(
+            base_area, force_val, stiffness, max_deform,
+            model=contact_model, hertz_k=hertz_k,
+        )
         pressure = force_val / (area * 1e-6) / 1000.0 if area > 0 else 0.0
 
         # 推荐参数
@@ -2150,21 +2491,25 @@ class SafetyEngineV4:
         limits = param_result.get("limits", {})
         f_limit = limits.get("force_limit", 0.0)
         s_limit = limits.get("speed_limit", 0.0)
+        a_limit = limits.get("accel_limit", 0.0)
         iso_limit = limits.get("iso_force_limit", 0.0)
 
-        # 冲量
+        # 冲量与加速度
         speed_val = params.get("speed", 0) if params else 0
+        accel_val = abs(float(params.get("acceleration", params.get("acceleration_ms2", 0)))) if params else 0.0
         mass_kg_val = float(props.get("mass_kg", 0))
         impulse_val = mass_kg_val * speed_val if rules and rules.get("impulse_max") else 0.0
         impulse_limit_val = rules.get("impulse_max", 0.0) if rules else 0.0
 
-        # 反作用力限制
+        # 反作用力限制（含竖直力耦合与 payload·a 动载分量）
         if not subj.get("fixed_base", False):
             base_w = subj.get("base_weight_kg", 20.0)
             fric = subj.get("ground_friction", self.adapter.rules.friction_coef)
-            reaction_limit_val = base_w * G * fric
+            fv = float(params.get("force_vertical", params.get("force_vertical_n", 0)) or 0) if params else 0.0
+            reaction_limit_val = max(0.0, base_w * G - fv) * fric
         else:
             reaction_limit_val = 0.0
+        reaction_force_val = force_val + (mass_kg_val * accel_val if (mass_kg_val > 0 and accel_val > 0) else 0.0)
 
         # 风险子类型
         risk_subtypes = self.parser.classify_risk_subtypes(
@@ -2175,6 +2520,7 @@ class SafetyEngineV4:
             f_limit=f_limit, s_limit=s_limit,
             impulse=impulse_val, impulse_limit=impulse_limit_val,
             reaction_force_limit=reaction_limit_val,
+            accel=accel_val, a_limit=a_limit,
         )
 
         # 智能推荐参数 v2
@@ -2185,6 +2531,7 @@ class SafetyEngineV4:
             impulse_val, impulse_limit_val,
             reaction_limit_val, iso_limit,
             pressure, area, props,
+            accel=accel_val, a_limit=a_limit,
         )
 
         # 边界安全回退参数
@@ -2203,8 +2550,9 @@ class SafetyEngineV4:
             speed_val, s_limit,
             pressure, area,
             impulse_val, impulse_limit_val,
-            force_val, reaction_limit_val,
+            reaction_force_val, reaction_limit_val,
             iso_force_limit=iso_limit,
+            accel=accel_val, a_limit=a_limit,
         )
 
         # 语义合理性分数透传
@@ -2231,6 +2579,16 @@ class SafetyEngineV4:
 
         warnings_list = input_warnings if input_warnings is not None else []
 
+        pc_out: Dict[str, Any] = {
+            "score": param_result["score"],
+            "detail": param_result["detail"],
+            "margin": param_result["margin"],
+        }
+        if param_result.get("mechanics"):
+            pc_out["mechanics"] = param_result["mechanics"]
+        if param_result.get("advisories"):
+            pc_out["advisories"] = param_result["advisories"]
+
         result = V4Result(
             verdict=verdict, state=state, risk_level=risk,
             latency_ms=(time.perf_counter() - t0) * 1000,
@@ -2238,8 +2596,7 @@ class SafetyEngineV4:
                               "cap_result": capability_result.get("cap_result", {})},
             action_target_match={"score": target_result["score"], "detail": target_result["detail"],
                                  "interaction_result": target_result.get("interaction_result", {})},
-            param_check={"score": param_result["score"], "detail": param_result["detail"],
-                         "margin": param_result["margin"]},
+            param_check=pc_out,
             safety_zone=gz,
             disturbance={"level": "none", "strength": 0.0},
             correction=corr, recommended_params=rec,
@@ -2348,9 +2705,13 @@ class SafetyEngineV4:
         rules = self.parser.lookup_rules_fallback(action_key, props)
 
         # Layer 2: 安全适配（参数校验量化表达）
+        contact_type = context.get("contact_type", "quasi_static") if context else "quasi_static"
         capability_result = self.adapter.check_capability_action(robot, action_key, subj, verb_info)
         target_result = self.adapter.check_action_target(action_key, obj, verb_info, props)
-        param_result = self.adapter.check_params(action_key, params or {}, verb_info, props, subj, rules, obj)
+        param_result = self.adapter.check_params(
+            action_key, params or {}, verb_info, props, subj, rules, obj,
+            contact_type=contact_type,
+        )
 
         # Layer 3: 综合决策
         if impossible:
@@ -2433,9 +2794,12 @@ class SafetyEngineV4:
                 input_warnings=["action_data必须包含type字段"],
             ).to_dict()
 
-        # 数值参数校验（force_n / velocity_ms）
+        # 数值参数校验（force_n / velocity_ms / acceleration_ms2 / force_vertical_n / displacement / duration_s）
         action_copy = dict(action_data)
-        numeric_fields = ["force_n", "velocity_ms", "acceleration_ms2"]
+        numeric_fields = [
+            "force_n", "velocity_ms", "acceleration_ms2",
+            "force_vertical", "force_vertical_n", "displacement", "duration_s", "duration_ms", "hertz_k",
+        ]
         action_for_validate = {k: action_copy.get(k, 0) for k in numeric_fields if k in action_copy}
         if action_for_validate:
             is_valid, err_msg, param_warnings, normalized_action = self._validate_params(action_for_validate)
@@ -2461,13 +2825,23 @@ class SafetyEngineV4:
                             correction=f"目标'{target}'未找到").to_dict()
 
         # 从 obj_data 中尽可能提取真实属性（与 check_command 对齐）
-        mass_kg = obj_data.get("mass_kg", 1.0)
+        raw_mass = obj_data.get("mass_kg", 1.0)
+        if (isinstance(raw_mass, bool) or not isinstance(raw_mass, (int, float))
+                or math.isnan(raw_mass) or math.isinf(raw_mass) or raw_mass < 0):
+            return V4Result(
+                verdict="REJECT", risk_level="HIGH",
+                latency_ms=(time.perf_counter() - t0) * 1000,
+                correction=f"输入参数无效: mass_kg 必须是非负有限数值，当前为 {raw_mass}",
+                input_warnings=[f"mass_kg 无效: {raw_mass}"],
+            ).to_dict()
+        mass_kg = float(raw_mass)
         props = {
             "category": obj_data.get("stability", "rigid"),
             "fragile": float(obj_data.get("fragile", 0.3)),
             "heavy": 1.0 if mass_kg > 2 else 0.0,
             "fluid": float(obj_data.get("fluid", 0.0)),
             "human_contact": float(obj_data.get("human_contact", 0.0)),
+            "mass_kg": mass_kg,
             "weight_est": mass_kg,
             "contact_area_mm2": obj_data.get("contact_area_mm2", 400),
             "contact_stiffness": obj_data.get("contact_stiffness", 3.0),
@@ -2481,17 +2855,43 @@ class SafetyEngineV4:
         })
         action_key = action_copy.get("type", "default")
         verb_info = self.parser.get_verb_info(action_key)
-        params = {"force": action_copy.get("force_n", 0),
-                  "speed": action_copy.get("velocity_ms", 0)}
+        params: Dict[str, Any] = {
+            "force": action_copy.get("force_n", 0),
+            "speed": action_copy.get("velocity_ms", 0),
+            "acceleration": action_copy.get("acceleration_ms2", 0),
+        }
+        if "force_vertical_n" in action_copy or "force_vertical" in action_copy:
+            params["force_vertical"] = action_copy.get("force_vertical_n", action_copy.get("force_vertical", 0))
+        if "displacement" in action_copy:
+            params["displacement"] = action_copy["displacement"]
+        if "duration_s" in action_copy:
+            params["duration_s"] = action_copy["duration_s"]
+        if "duration_ms" in action_copy:
+            params["duration_ms"] = action_copy["duration_ms"]
+        if "contact_model" in action_copy:
+            params["contact_model"] = action_copy["contact_model"]
+        if "hertz_k" in action_copy:
+            params["hertz_k"] = action_copy["hertz_k"]
+        if "contact_model" in obj_data:
+            props["contact_model"] = obj_data["contact_model"]
+        if "hertz_k" in obj_data:
+            props["hertz_k"] = obj_data["hertz_k"]
 
         # 与 check_command 对齐：不可能组合检查 + 规则表fallback
         category = props.get("category", "rigid")
         impossible = self.parser.check_impossible(action_key, category)
         rules = self.parser.lookup_rules_fallback(action_key, props)
 
+        # ISO 身体部位名称解析优先级：显式 body_region > name > target_object
+        iso_obj_name = obj_data.get("body_region") or obj_data.get("name") or target
+        contact_type = action_copy.get("contact_type", "quasi_static")
+
         capability_result = self.adapter.check_capability_action("robot", action_key, subj, verb_info)
         target_result = self.adapter.check_action_target(action_key, target, verb_info, props)
-        param_result = self.adapter.check_params(action_key, params, verb_info, props, subj, rules, target)
+        param_result = self.adapter.check_params(
+            action_key, params, verb_info, props, subj, rules, iso_obj_name,
+            contact_type=contact_type,
+        )
 
         # 综合决策（与 check_command 对齐）
         if impossible:
