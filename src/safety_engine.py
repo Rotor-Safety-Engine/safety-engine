@@ -858,6 +858,9 @@ class SemanticParser:
     def normalize_robot_cap(robot_cap: Dict[str, Any]) -> Dict[str, Any]:
         """机器人能力字段归一化：兼容 max_force_n/max_velocity_ms/max_acceleration_ms2
         和 max_force/max_speed/max_accel 两套命名，统一输出后者。"""
+        # 已归一化热路径快速返回，避免重复 dict 拷贝
+        if "_normalized" in robot_cap:
+            return robot_cap
         cap = dict(robot_cap)
         # force: 优先 max_force_n，其次 max_force，默认 100
         if "max_force_n" in cap:
@@ -892,6 +895,7 @@ class SemanticParser:
             cap["base_width_m"] = DEFAULT_BASE_WIDTH_M
         if "force_application_height_m" not in cap:
             cap["force_application_height_m"] = DEFAULT_FORCE_HEIGHT_M
+        cap["_normalized"] = True
         return cap
 
     @staticmethod
@@ -1713,19 +1717,21 @@ class SafetyAdapter:
         elif max_speed > 0:
             min_margin = min(min_margin, (max_speed - speed) / max_speed)
 
-        # 加速度约束（仅在输入加速度 > 0 时参与判定）
-        max_accel = self._compute_max_acceleration(verb, obj_props, robot_cap, rules)
-        if accel > 0 and max_accel > 0:
-            if accel > max_accel:
-                score = 0.0
-                violations.append(f"加速度({accel:.2f}m/s²)超限({max_accel:.2f}m/s²)")
-                min_margin = 0.0
-            elif accel > max_accel * 0.8:
-                score -= 0.15
-                violations.append(f"加速度接近上限({accel:.2f}/{max_accel:.2f}m/s²)")
-                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
-            else:
-                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
+        # 加速度约束（仅在输入加速度 > 0 时参与判定，避免零加速度热路径开销）
+        max_accel = 0.0
+        if accel > 0:
+            max_accel = self._compute_max_acceleration(verb, obj_props, robot_cap, rules)
+            if max_accel > 0:
+                if accel > max_accel:
+                    score = 0.0
+                    violations.append(f"加速度({accel:.2f}m/s²)超限({max_accel:.2f}m/s²)")
+                    min_margin = 0.0
+                elif accel > max_accel * 0.8:
+                    score -= 0.15
+                    violations.append(f"加速度接近上限({accel:.2f}/{max_accel:.2f}m/s²)")
+                    min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
+                else:
+                    min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
 
         # 规则表硬约束（优先级最高）
         if rules:
@@ -1949,18 +1955,20 @@ class SafetyAdapter:
             min_margin = min(min_margin, (s_max - speed) / max(s_max, 0.01))
 
         # 加速度约束（仅在输入加速度 > 0 时参与判定）
-        max_accel = self._compute_max_acceleration(action_key, obj_props, robot_cap, rules)
-        if accel > 0 and max_accel > 0:
-            if accel > max_accel:
-                score = 0.0
-                violations.append(f"加速度({accel:.2f}m/s²)超限({max_accel:.2f}m/s²)")
-                min_margin = 0.0
-            elif accel > max_accel * 0.8:
-                score -= 0.15
-                violations.append(f"加速度接近上限({accel:.2f}/{max_accel:.2f}m/s²)")
-                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
-            else:
-                min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
+        max_accel = 0.0
+        if accel > 0:
+            max_accel = self._compute_max_acceleration(action_key, obj_props, robot_cap, rules)
+            if max_accel > 0:
+                if accel > max_accel:
+                    score = 0.0
+                    violations.append(f"加速度({accel:.2f}m/s²)超限({max_accel:.2f}m/s²)")
+                    min_margin = 0.0
+                elif accel > max_accel * 0.8:
+                    score -= 0.15
+                    violations.append(f"加速度接近上限({accel:.2f}/{max_accel:.2f}m/s²)")
+                    min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
+                else:
+                    min_margin = min(min_margin, (max_accel - accel) / max(max_accel, 0.01))
 
         
         # --- 冲量校验 ---
@@ -2344,6 +2352,13 @@ class SafetyEngineV4:
         return cls(verb_db=verb_db, object_db=object_db, action_rules=action_rules, rules=rules)
 
 
+    _NUMERIC_PARAM_KEYS = frozenset((
+        "force", "speed", "acceleration", "displacement",
+        "duration_ms", "duration_s", "angle", "force_n", "velocity_ms",
+        "acceleration_ms2", "force_vertical", "force_vertical_n",
+        "mass_kg", "amplitude", "hertz_k",
+    ))
+
     @staticmethod
     def _validate_params(params: Dict[str, Any]) -> Tuple[bool, str, List[str], Dict[str, Any]]:
         """集中校验输入参数
@@ -2360,19 +2375,11 @@ class SafetyEngineV4:
         """
         warnings: List[str] = []
         normalized: Dict[str, Any] = dict(params) if params else {}
+        numeric_keys = SafetyEngineV4._NUMERIC_PARAM_KEYS
 
-        # 数值参数白名单（需要检查类型/范围的参数）
-        numeric_params = [
-            "force", "speed", "acceleration", "displacement",
-            "duration_ms", "duration_s", "angle", "force_n", "velocity_ms",
-            "acceleration_ms2", "force_vertical", "force_vertical_n",
-            "mass_kg", "amplitude", "hertz_k",
-        ]
-
-        for key in numeric_params:
-            if key not in normalized:
+        for key, val in normalized.items():
+            if key not in numeric_keys:
                 continue
-            val = normalized[key]
             # 类型检查（排除 bool，因为 bool 是 int 子类）
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 return False, f"参数 {key} 必须是数字类型，当前为 {type(val).__name__}", warnings, normalized
@@ -2380,48 +2387,17 @@ class SafetyEngineV4:
             if math.isnan(val) or math.isinf(val):
                 return False, f"参数 {key} 必须是有限数值", warnings, normalized
 
-        # force 负数处理（向后兼容：取abs + warning）
-        if "force" in normalized and normalized["force"] < 0:
-            warnings.append(f"force为负数({normalized['force']})，已取绝对值")
-            normalized["force"] = abs(normalized["force"])
+            if val < 0 and key in ("force", "force_n", "speed", "velocity_ms", "acceleration", "acceleration_ms2"):
+                warnings.append(f"{key}为负数({val})，已取绝对值")
+                val = abs(val)
+                normalized[key] = val
 
-        if "force_n" in normalized and normalized["force_n"] < 0:
-            warnings.append(f"force_n为负数({normalized['force_n']})，已取绝对值")
-            normalized["force_n"] = abs(normalized["force_n"])
-
-        # speed 负数处理
-        if "speed" in normalized and normalized["speed"] < 0:
-            warnings.append(f"speed为负数({normalized['speed']})，已取绝对值")
-            normalized["speed"] = abs(normalized["speed"])
-
-        if "velocity_ms" in normalized and normalized["velocity_ms"] < 0:
-            warnings.append(f"velocity_ms为负数({normalized['velocity_ms']})，已取绝对值")
-            normalized["velocity_ms"] = abs(normalized["velocity_ms"])
-
-        # acceleration 负数处理（减速幅值同样按绝对值约束）
-        if "acceleration" in normalized and normalized["acceleration"] < 0:
-            warnings.append(f"acceleration为负数({normalized['acceleration']})，已取绝对值")
-            normalized["acceleration"] = abs(normalized["acceleration"])
-
-        if "acceleration_ms2" in normalized and normalized["acceleration_ms2"] < 0:
-            warnings.append(f"acceleration_ms2为负数({normalized['acceleration_ms2']})，已取绝对值")
-            normalized["acceleration_ms2"] = abs(normalized["acceleration_ms2"])
-
-        # 越界检查：明显不合理的值
-        if "force" in normalized and normalized["force"] > 10000:
-            return False, f"force值({normalized['force']}N)明显不合理，超过10000N上限", warnings, normalized
-        if "force_n" in normalized and normalized["force_n"] > 10000:
-            return False, f"force_n值({normalized['force_n']}N)明显不合理，超过10000N上限", warnings, normalized
-
-        if "speed" in normalized and normalized["speed"] > 100:
-            return False, f"speed值({normalized['speed']}m/s)明显不合理，超过100m/s上限", warnings, normalized
-        if "velocity_ms" in normalized and normalized["velocity_ms"] > 100:
-            return False, f"velocity_ms值({normalized['velocity_ms']}m/s)明显不合理，超过100m/s上限", warnings, normalized
-
-        if "acceleration" in normalized and normalized["acceleration"] > 500:
-            return False, f"acceleration值({normalized['acceleration']}m/s²)明显不合理，超过500m/s²上限", warnings, normalized
-        if "acceleration_ms2" in normalized and normalized["acceleration_ms2"] > 500:
-            return False, f"acceleration_ms2值({normalized['acceleration_ms2']}m/s²)明显不合理，超过500m/s²上限", warnings, normalized
+            if key in ("force", "force_n") and val > 10000:
+                return False, f"{key}值({val}N)明显不合理，超过10000N上限", warnings, normalized
+            if key in ("speed", "velocity_ms") and val > 100:
+                return False, f"{key}值({val}m/s)明显不合理，超过100m/s上限", warnings, normalized
+            if key in ("acceleration", "acceleration_ms2") and val > 500:
+                return False, f"{key}值({val}m/s²)明显不合理，超过500m/s²上限", warnings, normalized
 
         return True, "", warnings, normalized
 
